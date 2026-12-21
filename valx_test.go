@@ -1,11 +1,12 @@
 package valx_test
 
 import (
+	"errors"
 	"testing"
 
-	"github.com/zkrebbekx/valx"
-
 	. "github.com/smartystreets/goconvey/convey"
+
+	"github.com/zkrebbekx/valx"
 )
 
 type Address struct {
@@ -345,7 +346,8 @@ func TestMultipleViolationsAggregated(t *testing.T) {
 
 			Convey("Then both violations are reported together", func() {
 				So(err, ShouldNotBeNil)
-				ve, ok := err.(valx.ValidationErrors)
+				var ve valx.ValidationErrors
+				ok := errors.As(err, &ve)
 				So(ok, ShouldBeTrue)
 				So(len(ve), ShouldEqual, 2)
 				So(ve[0].Field, ShouldEqual, "Role")
@@ -365,7 +367,8 @@ func TestCompoundRuleViolations(t *testing.T) {
 
 			Convey("Then every failing rule for that field is reported, not just the first", func() {
 				So(err, ShouldNotBeNil)
-				ve, ok := err.(valx.ValidationErrors)
+				var ve valx.ValidationErrors
+				ok := errors.As(err, &ve)
 				So(ok, ShouldBeTrue)
 				So(len(ve), ShouldEqual, 2)
 				So(ve[0].Tag, ShouldEqual, "required")
@@ -393,7 +396,7 @@ func TestValidateAcceptsPointer(t *testing.T) {
 			err := valx.Validate((*Signup)(nil))
 
 			Convey("Then it errors clearly rather than panicking", func() {
-				So(err, ShouldNotBeNil)
+				So(errors.Is(err, valx.ErrNotStruct), ShouldBeTrue)
 				So(err.Error(), ShouldContainSubstring, "nil")
 			})
 		})
@@ -436,7 +439,7 @@ func TestValidateRejectsUntypedNil(t *testing.T) {
 			err := valx.Validate(s)
 
 			Convey("Then it reports the nil rather than panicking", func() {
-				So(err, ShouldNotBeNil)
+				So(errors.Is(err, valx.ErrNotStruct), ShouldBeTrue)
 				So(err.Error(), ShouldContainSubstring, "nil")
 			})
 		})
@@ -449,7 +452,7 @@ func TestValidateRejectsNonStruct(t *testing.T) {
 			err := valx.Validate(42)
 
 			Convey("Then it reports the misuse", func() {
-				So(err, ShouldNotBeNil)
+				So(errors.Is(err, valx.ErrNotStruct), ShouldBeTrue)
 				So(err.Error(), ShouldContainSubstring, "requires a struct")
 			})
 		})
@@ -489,13 +492,39 @@ type missingParam struct {
 	Field string `valx:"min"`
 }
 
-func TestMalformedTagPanics(t *testing.T) {
+type badTagThenViolation struct {
+	First  string `valx:"requird"`
+	Second string `valx:"required"`
+}
+
+func TestMalformedTag(t *testing.T) {
 	Convey("Given a struct with an unknown rule name", t, func() {
 		v := badRuleName{Field: "x"}
 
 		Convey("When validated", func() {
-			Convey("Then it panics rather than silently skipping the typo", func() {
-				So(func() { _ = valx.Validate(v) }, ShouldPanic)
+			err := valx.Validate(v)
+
+			Convey("Then it returns ErrBadTag rather than silently skipping the typo", func() {
+				So(errors.Is(err, valx.ErrBadTag), ShouldBeTrue)
+				So(err.Error(), ShouldContainSubstring, "unknown rule")
+			})
+
+			Convey("Then the error is not a ValidationErrors", func() {
+				var ve valx.ValidationErrors
+				So(errors.As(err, &ve), ShouldBeFalse)
+			})
+		})
+	})
+
+	Convey("Given a malformed tag followed by a field that violates its rule", t, func() {
+		v := badTagThenViolation{}
+
+		Convey("When validated", func() {
+			err := valx.Validate(v)
+
+			Convey("Then only the malformed tag is reported", func() {
+				So(errors.Is(err, valx.ErrBadTag), ShouldBeTrue)
+				So(err.Error(), ShouldNotContainSubstring, "Second")
 			})
 		})
 	})
@@ -504,8 +533,11 @@ func TestMalformedTagPanics(t *testing.T) {
 		v := badRuleParam{Field: "x"}
 
 		Convey("When validated", func() {
-			Convey("Then it panics", func() {
-				So(func() { _ = valx.Validate(v) }, ShouldPanic)
+			err := valx.Validate(v)
+
+			Convey("Then it returns ErrBadTag", func() {
+				So(errors.Is(err, valx.ErrBadTag), ShouldBeTrue)
+				So(err.Error(), ShouldContainSubstring, "non-numeric parameter")
 			})
 		})
 	})
@@ -514,8 +546,11 @@ func TestMalformedTagPanics(t *testing.T) {
 		v := missingParam{Field: "x"}
 
 		Convey("When validated", func() {
-			Convey("Then it panics", func() {
-				So(func() { _ = valx.Validate(v) }, ShouldPanic)
+			err := valx.Validate(v)
+
+			Convey("Then it returns ErrBadTag", func() {
+				So(errors.Is(err, valx.ErrBadTag), ShouldBeTrue)
+				So(err.Error(), ShouldContainSubstring, "requires a parameter")
 			})
 		})
 	})

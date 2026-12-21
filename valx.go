@@ -41,18 +41,39 @@
 // A tag whose syntax is malformed — an unknown rule name, or a parameter that
 // doesn't parse as a number where one is required — is a programmer error,
 // not a data error: it can never be fixed by different input, only by
-// editing the tag. Validate therefore panics immediately, the same instant
-// the field is reached, so the mistake surfaces in the first test run rather
-// than as a silently-skipped check.
+// editing the tag. Validate returns it as an error that wraps [ErrBadTag],
+// not as [ValidationErrors], so a caller can tell the two apart and a typo
+// in a tag cannot crash a server.
 package valx
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
+
+// Rule names, as written in a tag.
+const (
+	ruleRequired = "required"
+	ruleOneOf    = "oneof"
+	ruleMin      = "min"
+	ruleMax      = "max"
+	ruleLen      = "len"
+	ruleGT       = "gt"
+	ruleLT       = "lt"
+)
+
+// ErrBadTag wraps the error Validate returns for a malformed tag: an unknown
+// rule, a missing parameter, or a non-numeric parameter.
+var ErrBadTag = errors.New("valx: malformed tag")
+
+// ErrNotStruct wraps the error Validate returns when its argument is not a
+// struct or a non-nil pointer to one.
+var ErrNotStruct = errors.New("valx: Validate requires a struct or a non-nil pointer to one")
 
 // FieldError reports a single rule violation.
 type FieldError struct {
@@ -68,19 +89,19 @@ type FieldError struct {
 
 func (e FieldError) Error() string {
 	switch e.Tag {
-	case "required":
-		return fmt.Sprintf("%s is required", e.Field)
-	case "oneof":
+	case ruleRequired:
+		return e.Field + " is required"
+	case ruleOneOf:
 		return fmt.Sprintf("%s must be one of [%s]", e.Field, e.Param)
-	case "min":
+	case ruleMin:
 		return fmt.Sprintf("%s must be at least %s", e.Field, e.Param)
-	case "max":
+	case ruleMax:
 		return fmt.Sprintf("%s must be at most %s", e.Field, e.Param)
-	case "len":
+	case ruleLen:
 		return fmt.Sprintf("%s must have length %s", e.Field, e.Param)
-	case "gt":
+	case ruleGT:
 		return fmt.Sprintf("%s must be greater than %s", e.Field, e.Param)
-	case "lt":
+	case ruleLT:
 		return fmt.Sprintf("%s must be less than %s", e.Field, e.Param)
 	default:
 		return fmt.Sprintf("%s failed %s=%s", e.Field, e.Tag, e.Param)
@@ -101,7 +122,9 @@ func (e ValidationErrors) Error() string {
 
 // Validate checks every exported field of s against its `valx` tag, s must
 // be a struct or a non-nil pointer to one. It returns nil if every rule
-// passes, or a non-nil [ValidationErrors] naming every violation found.
+// passes, or a non-nil [ValidationErrors] naming every violation found. A
+// malformed tag returns an error that wraps [ErrBadTag], and an argument that
+// is not a struct returns an error that wraps [ErrNotStruct].
 //
 // Validate performs only reads and holds no state, so it is safe to call
 // concurrently.
@@ -119,22 +142,25 @@ func ValidateWith[T any](s T, tagKey string) error {
 	}
 	v := reflect.ValueOf(s)
 	if !v.IsValid() {
-		return fmt.Errorf("valx: Validate called on a nil value")
+		return fmt.Errorf("%w: got a nil value", ErrNotStruct)
 	}
 	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
-			return fmt.Errorf("valx: Validate called on a nil %T", s)
+			return fmt.Errorf("%w: got a nil %T", ErrNotStruct, s)
 		}
 		v = v.Elem()
 	}
 	if v.Kind() != reflect.Struct {
-		return fmt.Errorf("valx: Validate requires a struct, got %s", v.Kind())
+		return fmt.Errorf("%w: got %s", ErrNotStruct, v.Kind())
 	}
 
-	var errs ValidationErrors
-	walkStruct(v, "", tagKey, &errs)
-	if len(errs) > 0 {
-		return errs
+	w := walker{tagKey: tagKey}
+	w.walkStruct(v, "")
+	if w.bad != nil {
+		return w.bad
+	}
+	if len(w.errs) > 0 {
+		return w.errs
 	}
 	return nil
 }
@@ -147,66 +173,80 @@ func MustValidate[T any](s T) {
 	}
 }
 
-func walkStruct(v reflect.Value, prefix, tagKey string, errs *ValidationErrors) {
-	t := v.Type()
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		if !f.IsExported() {
-			continue
-		}
-		tag := f.Tag.Get(tagKey)
-		if tag == "-" {
-			continue
-		}
+// walker collects violations while it walks a value. bad holds the first
+// malformed tag; once it is set the walk stops adding work.
+type walker struct {
+	tagKey string
+	errs   ValidationErrors
+	bad    error
+}
 
+func (w *walker) walkStruct(v reflect.Value, prefix string) {
+	t := v.Type()
+	for i := range t.NumField() {
+		if w.bad != nil {
+			return
+		}
+		f := t.Field(i)
+		tag := f.Tag.Get(w.tagKey)
+		if !f.IsExported() || tag == "-" {
+			continue
+		}
 		path := f.Name
 		if prefix != "" {
 			path = prefix + "." + f.Name
 		}
-
-		rules := parseRules(tag, path)
-		fv := v.Field(i)
-
-		if fv.Kind() == reflect.Pointer {
-			if fv.IsNil() {
-				if hasRule(rules, "required") {
-					*errs = append(*errs, FieldError{Field: path, Tag: "required"})
-				}
-				continue
-			}
-			fv = fv.Elem()
-		}
-
-		for _, r := range rules {
-			if fe, ok := checkRule(fv, path, r); ok {
-				*errs = append(*errs, fe)
-			}
-		}
-
-		walkValue(fv, path, tagKey, errs)
+		w.walkField(v.Field(i), path, tag)
 	}
+}
+
+func (w *walker) walkField(fv reflect.Value, path, tag string) {
+	rules, err := parseRules(tag, path)
+	if err != nil {
+		w.bad = err
+		return
+	}
+	if fv.Kind() == reflect.Pointer {
+		if fv.IsNil() {
+			if hasRule(rules, ruleRequired) {
+				w.errs = append(w.errs, FieldError{Field: path, Tag: ruleRequired})
+			}
+			return
+		}
+		fv = fv.Elem()
+	}
+	for _, r := range rules {
+		fe, failed, err := checkRule(fv, path, r)
+		if err != nil {
+			w.bad = err
+			return
+		}
+		if failed {
+			w.errs = append(w.errs, fe)
+		}
+	}
+	w.walkValue(fv, path)
 }
 
 // walkValue recurses into structs reachable from fv: directly, through a
 // slice/array/map of structs, or through pointers to either.
-func walkValue(fv reflect.Value, path, tagKey string, errs *ValidationErrors) {
+func (w *walker) walkValue(fv reflect.Value, path string) {
 	switch fv.Kind() {
 	case reflect.Struct:
-		walkStruct(fv, path, tagKey, errs)
+		w.walkStruct(fv, path)
 	case reflect.Slice, reflect.Array:
-		for i := 0; i < fv.Len(); i++ {
-			elem := indirect(fv.Index(i))
-			if elem.Kind() == reflect.Struct {
-				walkStruct(elem, fmt.Sprintf("%s[%d]", path, i), tagKey, errs)
+		for i := range fv.Len() {
+			if elem := indirect(fv.Index(i)); elem.Kind() == reflect.Struct {
+				w.walkStruct(elem, fmt.Sprintf("%s[%d]", path, i))
 			}
 		}
 	case reflect.Map:
 		for _, k := range fv.MapKeys() {
-			elem := indirect(fv.MapIndex(k))
-			if elem.Kind() == reflect.Struct {
-				walkStruct(elem, fmt.Sprintf("%s[%v]", path, k.Interface()), tagKey, errs)
+			if elem := indirect(fv.MapIndex(k)); elem.Kind() == reflect.Struct {
+				w.walkStruct(elem, fmt.Sprintf("%s[%v]", path, k.Interface()))
 			}
 		}
+	default:
 	}
 }
 
@@ -235,21 +275,20 @@ func hasRule(rules []rule, name string) bool {
 	return false
 }
 
-// known rule names; checked against at parse time so a typo panics
-// immediately rather than being silently skipped.
-var knownRules = map[string]bool{
-	"required": true,
-	"oneof":    true,
-	"min":      true,
-	"max":      true,
-	"len":      true,
-	"gt":       true,
-	"lt":       true,
+// isKnownRule reports whether name is a rule. parseRules checks every name, so
+// a typo is reported, not silently skipped.
+func isKnownRule(name string) bool {
+	switch name {
+	case ruleRequired, ruleOneOf, ruleMin, ruleMax, ruleLen, ruleGT, ruleLT:
+		return true
+	default:
+		return false
+	}
 }
 
-func parseRules(tag, path string) []rule {
+func parseRules(tag, path string) ([]rule, error) {
 	if tag == "" {
-		return nil
+		return nil, nil
 	}
 	clauses := strings.Split(tag, ",")
 	rules := make([]rule, 0, len(clauses))
@@ -259,62 +298,64 @@ func parseRules(tag, path string) []rule {
 			continue
 		}
 		name, param, _ := strings.Cut(c, "=")
-		if !knownRules[name] {
-			panic(fmt.Sprintf("valx: %s: unknown rule %q in tag %q", path, name, tag))
+		if !isKnownRule(name) {
+			return nil, fmt.Errorf("%w: %s: unknown rule %q in tag %q", ErrBadTag, path, name, tag)
 		}
-		if name != "required" && param == "" {
-			panic(fmt.Sprintf("valx: %s: rule %q requires a parameter in tag %q", path, name, tag))
+		if name != ruleRequired && param == "" {
+			return nil, fmt.Errorf("%w: %s: rule %q requires a parameter in tag %q", ErrBadTag, path, name, tag)
 		}
 		rules = append(rules, rule{Name: name, Param: param})
 	}
-	return rules
+	return rules, nil
 }
 
-func checkRule(fv reflect.Value, path string, r rule) (FieldError, bool) {
+// checkRule applies r to fv. failed reports a violation, described by fe; err
+// reports a malformed rule.
+func checkRule(fv reflect.Value, path string, r rule) (fe FieldError, failed bool, err error) {
+	fe = FieldError{Field: path, Tag: r.Name, Param: r.Param}
 	switch r.Name {
-	case "required":
-		if fv.IsZero() {
-			return FieldError{Field: path, Tag: "required"}, true
-		}
-	case "oneof":
-		if !checkOneOf(fv, r.Param) {
-			return FieldError{Field: path, Tag: "oneof", Param: r.Param}, true
-		}
-	case "min":
-		n := parseFloatParam(path, r)
-		if count, ok := countOf(fv); ok && count < n {
-			return FieldError{Field: path, Tag: "min", Param: r.Param}, true
-		}
-	case "max":
-		n := parseFloatParam(path, r)
-		if count, ok := countOf(fv); ok && count > n {
-			return FieldError{Field: path, Tag: "max", Param: r.Param}, true
-		}
-	case "len":
-		n := parseFloatParam(path, r)
-		if count, ok := countOf(fv); ok && count != n {
-			return FieldError{Field: path, Tag: "len", Param: r.Param}, true
-		}
-	case "gt":
-		n := parseFloatParam(path, r)
-		if val, ok := numericOf(fv); ok && val <= n {
-			return FieldError{Field: path, Tag: "gt", Param: r.Param}, true
-		}
-	case "lt":
-		n := parseFloatParam(path, r)
-		if val, ok := numericOf(fv); ok && val >= n {
-			return FieldError{Field: path, Tag: "lt", Param: r.Param}, true
-		}
+	case ruleRequired:
+		fe.Param = ""
+		return fe, fv.IsZero(), nil
+	case ruleOneOf:
+		return fe, !checkOneOf(fv, r.Param), nil
+	default:
 	}
-	return FieldError{}, false
+	n, err := parseFloatParam(path, r)
+	if err != nil {
+		return FieldError{}, false, err
+	}
+	// min, max and len measure a size; gt and lt compare a number.
+	measure := countOf
+	if r.Name == ruleGT || r.Name == ruleLT {
+		measure = numericOf
+	}
+	got, ok := measure(fv)
+	return fe, ok && violates(r.Name, got, n), nil
 }
 
-func parseFloatParam(path string, r rule) float64 {
+// violates reports whether got breaks the numeric rule name against want.
+func violates(name string, got, want float64) bool {
+	switch name {
+	case ruleMin:
+		return got < want
+	case ruleMax:
+		return got > want
+	case ruleLen:
+		return got != want
+	case ruleGT:
+		return got <= want
+	default: // ruleLT
+		return got >= want
+	}
+}
+
+func parseFloatParam(path string, r rule) (float64, error) {
 	n, err := strconv.ParseFloat(r.Param, 64)
 	if err != nil {
-		panic(fmt.Sprintf("valx: %s: rule %q has a non-numeric parameter %q", path, r.Name, r.Param))
+		return 0, fmt.Errorf("%w: %s: rule %q has a non-numeric parameter %q", ErrBadTag, path, r.Name, r.Param)
 	}
-	return n
+	return n, nil
 }
 
 // countOf reports the "size" of fv for min/max/len: rune count for strings,
@@ -350,12 +391,7 @@ func checkOneOf(fv reflect.Value, param string) bool {
 	switch fv.Kind() {
 	case reflect.String:
 		s := fv.String()
-		for _, tok := range tokens {
-			if s == tok {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(tokens, s)
 	default:
 		val, ok := numericOf(fv)
 		if !ok {

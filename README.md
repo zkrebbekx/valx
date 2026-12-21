@@ -6,7 +6,7 @@ ranges, and `required` — in the spirit of
 [go-playground/validator](https://github.com/go-playground/validator) (v10),
 without the dependency.
 
-Library is zero-dependency. Go 1.23+.
+Library is zero-dependency. Go 1.26+.
 
 ```go
 import "github.com/zkrebbekx/valx"
@@ -66,8 +66,19 @@ Stack multiple rules on one field, comma-separated: `valx:"required,min=1,max=5"
 
 A malformed tag — an unknown rule name, or a parameter that isn't a valid
 number where one is required — is a programmer error, not a data error: no
-input will ever fix it. `Validate` panics on it immediately, so a typo is
-caught by the first test run instead of being silently skipped forever.
+input will ever fix it. `Validate` returns an error that wraps
+`valx.ErrBadTag` for it, so a typo is caught by the first test run instead of
+being silently skipped forever, and cannot crash a server. This error is not a
+`ValidationErrors`, so a caller can tell a bad tag from bad input:
+
+```go
+if errors.Is(err, valx.ErrBadTag) {
+	// fix the struct tag; no input can pass it
+}
+```
+
+A value that is not a struct, or a nil pointer, returns an error that wraps
+`valx.ErrNotStruct`.
 
 ## Error shape
 
