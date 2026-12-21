@@ -99,7 +99,8 @@ linters:
       # reflect.Kind has 27 values. A switch over it handles the few kinds
       # that apply and sends the rest to default; listing all of them would
       # hide the ones that matter.
-      ignore-enum-types: ^reflect\.Kind$
+      ignore-types:
+        - ^reflect\.Kind$
     govet:
       enable-all: true
       disable:
